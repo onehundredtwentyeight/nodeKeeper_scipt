@@ -86,7 +86,7 @@ curl -fsSL https://raw.githubusercontent.com/onehundredtwentyeight/nodeKeeper_sc
 ## Features
 
 1. **Pre-Flight IP, Censorship & Speed Tests**:
-   Runs `ipregion.sh`, `censorcheck.sh`, and the Ookla speedtest before applying system modifications and saves reports to `/opt/nodekeeper/logs/`. The Ookla CLI is installed automatically (APT repository on Debian/Ubuntu, with a Snap fallback on Ubuntu). Use `--skip-tests` to skip all pre-flight testing, or `--skip-checks` / `--skip-speedtest` to skip individual checks.
+   Runs `ipregion.sh`, `censorcheck.sh`, and the Ookla speedtest before applying system modifications and saves reports to `/opt/nodekeeper/logs/`. The Ookla CLI is installed automatically (via Snap on Ubuntu, and via the APT repository on Debian). Use `--skip-tests` to skip all pre-flight testing, or `--skip-checks` / `--skip-speedtest` to skip individual checks.
 2. **Full Custom Hostname**:
    Prompts for the exact hostname without forcing a prefix.
 3. **Core Networking & Security Stack**:

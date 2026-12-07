@@ -3291,13 +3291,41 @@ detect_os_id() {
 
 install_ookla_speedtest() {
     command -v speedtest >/dev/null 2>&1 && return 0
+    # Snap-installed speedtest lives in /snap/bin, which may be missing from
+    # PATH in non-interactive shells; treat it as already installed.
+    if [ -x /snap/bin/speedtest ]; then
+        export PATH="/snap/bin:${PATH}"
+        return 0
+    fi
 
     local os_id
     os_id="$(detect_os_id)"
     info "Installing Ookla Speedtest CLI (detected OS: ${os_id})..."
 
-    # Preferred path for Debian and Ubuntu: Ookla APT repository.
-    if [ "$os_id" = "debian" ] || [ "$os_id" = "ubuntu" ]; then
+    # Ubuntu: the Ookla packagecloud APT repo has no releases for recent
+    # Ubuntu suites (e.g. noble/24.04 returns 404), so Snap is the default.
+    if [ "$os_id" = "ubuntu" ]; then
+        export DEBIAN_FRONTEND=noninteractive
+        if ! command -v snap >/dev/null 2>&1; then
+            apt-get install -y snapd >/dev/null 2>&1 || true
+            systemctl enable --now snapd >/dev/null 2>&1 || true
+        fi
+        if command -v snap >/dev/null 2>&1; then
+            if snap install speedtest >/dev/null 2>&1; then
+                # Ensure /snap/bin is usable in non-interactive shells
+                # (it may not exist yet on a fresh snapd install).
+                export PATH="/snap/bin:${PATH}"
+                ok "Ookla Speedtest CLI installed via Snap."
+                return 0
+            fi
+            warn "Snap installation of speedtest failed."
+        else
+            warn "snapd is not available; cannot install speedtest via Snap."
+        fi
+    fi
+
+    # Debian: the Ookla APT repository provides debian suites (jessie..trixie).
+    if [ "$os_id" = "debian" ]; then
         if curl -fsSL https://packagecloud.io/install/repositories/ookla/speedtest-cli/script.deb.sh | bash >/dev/null 2>&1; then
             export DEBIAN_FRONTEND=noninteractive
             apt-get update -y >/dev/null 2>&1 || true
@@ -3308,27 +3336,6 @@ install_ookla_speedtest() {
             warn "APT installation of speedtest failed."
         else
             warn "Failed to configure the Ookla APT repository."
-        fi
-    fi
-
-    # Ubuntu fallback: use Snap only if the APT method was not sufficient.
-    if [ "$os_id" = "ubuntu" ]; then
-        info "Falling back to Snap for Ookla Speedtest CLI..."
-        export DEBIAN_FRONTEND=noninteractive
-        if ! command -v snap >/dev/null 2>&1; then
-            apt-get install -y snapd >/dev/null 2>&1 || true
-            systemctl enable --now snapd >/dev/null 2>&1 || true
-        fi
-        if command -v snap >/dev/null 2>&1; then
-            if snap install speedtest >/dev/null 2>&1; then
-                # Ensure /snap/bin is usable in non-interactive shells.
-                [ -d /snap/bin ] && export PATH="/snap/bin:${PATH}"
-                ok "Ookla Speedtest CLI installed via Snap."
-                return 0
-            fi
-            warn "Snap installation of speedtest failed."
-        else
-            warn "snapd is not available; cannot install speedtest via Snap."
         fi
     fi
 
