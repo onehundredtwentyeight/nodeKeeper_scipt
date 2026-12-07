@@ -1,4 +1,4 @@
-# nodeKeeper & remnainstall (v1.2)
+# nodeKeeper & remnainstall (v1.3)
 
 Automated, zero-intervention deployment and management suite for **Remnawave Nodes** and **3x-ui Panels** with built-in system hardening, native Cloudflare WARP, multi-mode Caddy selfsteal reverse proxy, scheduled autonomous maintenance, and self-updating CLI.
 
@@ -11,7 +11,7 @@ Automated, zero-intervention deployment and management suite for **Remnawave Nod
 - **Medium change (minor):** increments the 2nd digit (`1.1`, `1.2`)
 - **Global change (major):** increments the 1st digit (`2.0`)
 
-### Upgrading an Existing Node (1.0 / 1.1 → 1.2)
+### Upgrading an Existing Node (1.0 / 1.1 / 1.2 → 1.3)
 Simply re-run the installer on any already-deployed node:
 
 ```bash
@@ -19,9 +19,9 @@ curl -fsSL https://raw.githubusercontent.com/onehundredtwentyeight/nodeKeeper_sc
 ```
 
 The installer detects the active `nodeKeeper` installation, shows the installed vs. new version, and offers to run an in-place upgrade (preserving all settings in `/opt/nodekeeper/nodekeeper.env`), which automatically:
-1. Updates `/usr/local/bin/nodeKeeper` to `v1.2`.
+1. Updates `/usr/local/bin/nodeKeeper` to `v1.3`.
 2. Migrates ownership and permissions on `/opt/remnanode` (and `/var/log/remnanode`, `/var/www/html`, `/opt/3x-ui`) for the created `ADMIN_USER`.
-3. Configures passwordless `sudo` (`NOPASSWD: ALL`) for `ADMIN_USER` so non-interactive tasks work without password prompts (also applied automatically during cron updates from `1.1+` → `1.2` and manual upgrades from `1.0` → `1.2`).
+3. Configures passwordless `sudo` (`NOPASSWD: ALL`) for `ADMIN_USER` so non-interactive tasks work without password prompts (also applied automatically during cron updates from `1.1+` → `1.3` and manual upgrades from `1.0` → `1.3`).
 4. Refreshes `/opt/nodekeeper/maintenance.sh` without resetting your maintenance schedule.
 5. Registers the daily auto-update cron check.
 
@@ -48,7 +48,7 @@ curl -fsSL https://raw.githubusercontent.com/onehundredtwentyeight/nodeKeeper_sc
 curl -fsSL https://raw.githubusercontent.com/onehundredtwentyeight/nodeKeeper_scipt/main/remnainstall | bash
 ```
 
-The script asks for all parameters **once at the very beginning**, displays a summary, runs IP & censorship diagnostics (`ipregion` + `censorcheck`), and then completes the entire installation without any further prompts.
+The script asks for all parameters **once at the very beginning**, displays a summary, runs pre-flight diagnostics (`ipregion` + `censorcheck` + Ookla speedtest), and then completes the entire installation without any further prompts. Use `--skip-tests` to skip all pre-flight tests, or `--skip-speedtest` / `--skip-checks` to skip individual groups.
 
 ### 2. Zero-Touch Unattended Setup (With Config File or CLI Flags)
 Copy [`nodekeeper.conf.example`](nodekeeper.conf.example) to `nodekeeper.conf`, fill in your values, and execute:
@@ -85,8 +85,8 @@ curl -fsSL https://raw.githubusercontent.com/onehundredtwentyeight/nodeKeeper_sc
 
 ## Features
 
-1. **Pre-Flight IP & Censorship Checks**:
-   Runs `ipregion.sh` and `censorcheck.sh` before applying system modifications and saves reports to `/opt/nodekeeper/logs/`.
+1. **Pre-Flight IP, Censorship & Speed Tests**:
+   Runs `ipregion.sh`, `censorcheck.sh`, and the Ookla speedtest before applying system modifications and saves reports to `/opt/nodekeeper/logs/`. The Ookla CLI is installed automatically (APT repository on Debian/Ubuntu, with a Snap fallback on Ubuntu). Use `--skip-tests` to skip all pre-flight testing, or `--skip-checks` / `--skip-speedtest` to skip individual checks.
 2. **Full Custom Hostname**:
    Prompts for the exact hostname without forcing a prefix.
 3. **Core Networking & Security Stack**:

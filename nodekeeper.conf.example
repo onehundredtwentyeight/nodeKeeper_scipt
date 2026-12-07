@@ -1,5 +1,5 @@
 # ==============================================================================
-# nodeKeeper / remnainstall v1.2 — Configuration File Example
+# nodeKeeper / remnainstall v1.3 — Configuration File Example
 # ==============================================================================
 # Usage:
 #   bash install.sh --config /path/to/nodekeeper.conf --yes
@@ -65,8 +65,12 @@ SSH_PORT="22"
 INSTALL_WARP="true"
 
 # 8. Pre-flight Diagnostics
+# Master switch: run all pre-install tests (ipregion, censorcheck, Ookla speedtest)
+RUN_PREFLIGHT_TESTS="true"
 # Run ipregion and censorcheck before applying changes
 RUN_IP_CHECKS="true"
+# Run the Ookla speedtest during pre-flight
+RUN_SPEEDTEST="true"
 
 # 9. Maintenance & OS Auto-Update Schedule
 MAINT_ENABLED="true"

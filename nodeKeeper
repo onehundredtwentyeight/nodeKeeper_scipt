@@ -5,7 +5,7 @@
 # ==============================================================================
 set -o pipefail
 
-NK_VERSION="1.2"
+NK_VERSION="1.3"
 NK_REPO_RAW_URL_DEFAULT="https://raw.githubusercontent.com/onehundredtwentyeight/nodeKeeper_scipt/main"
 NK_DIR="/opt/nodekeeper"
 NK_ENV="${NK_DIR}/nodekeeper.env"
@@ -318,6 +318,9 @@ load_env() {
     MAINT_MAX_DAYS="${MAINT_MAX_DAYS:-10}"
     MAINT_LOGGING="${MAINT_LOGGING:-true}"
     MAINT_EXTRA_CMD="${MAINT_EXTRA_CMD:-}"
+    RUN_PREFLIGHT_TESTS="${RUN_PREFLIGHT_TESTS:-true}"
+    RUN_IP_CHECKS="${RUN_IP_CHECKS:-true}"
+    RUN_SPEEDTEST="${RUN_SPEEDTEST:-true}"
 }
 
 save_env() {
@@ -350,6 +353,9 @@ MAINT_MIN_DAYS=$(printf '%q' "${MAINT_MIN_DAYS}")
 MAINT_MAX_DAYS=$(printf '%q' "${MAINT_MAX_DAYS}")
 MAINT_LOGGING=$(printf '%q' "${MAINT_LOGGING}")
 MAINT_EXTRA_CMD=$(printf '%q' "${MAINT_EXTRA_CMD}")
+RUN_PREFLIGHT_TESTS=$(printf '%q' "${RUN_PREFLIGHT_TESTS}")
+RUN_IP_CHECKS=$(printf '%q' "${RUN_IP_CHECKS}")
+RUN_SPEEDTEST=$(printf '%q' "${RUN_SPEEDTEST}")
 EOF
         chmod 600 "$NK_ENV"
     )
@@ -1081,6 +1087,11 @@ if [ "$MAINT_LOGGING" = "true" ]; then
         echo "=== Diagnostics: $DATE ==="
         wget -qO - "https://raw.githubusercontent.com/vernette/ipregion/refs/heads/master/ipregion.sh" | bash
         wget -qO - "https://github.com/vernette/censorcheck/raw/master/censorcheck.sh" | bash
+        if command -v speedtest >/dev/null 2>&1; then
+            speedtest --accept-license --accept-gdpr
+        elif [ -x /snap/bin/speedtest ]; then
+            /snap/bin/speedtest --accept-license --accept-gdpr
+        fi
     } >> "$TEST_LOG" 2>&1
 
     find "$LOG_DIR" -type f -name "*.log" ! -name "autoupdate.log" -mtime +30 -delete 2>/dev/null || true
