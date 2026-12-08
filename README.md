@@ -1,4 +1,4 @@
-# nodeKeeper & remnainstall (v1.3.1)
+# nodeKeeper & remnainstall (v1.3.2)
 
 Automated, zero-intervention deployment and management suite for **Remnawave Nodes** and **3x-ui Panels** with built-in system hardening, native Cloudflare WARP, multi-mode Caddy selfsteal reverse proxy, scheduled autonomous maintenance, and self-updating CLI.
 
@@ -11,7 +11,7 @@ Automated, zero-intervention deployment and management suite for **Remnawave Nod
 - **Medium change (minor):** increments the 2nd digit (`1.1`, `1.2`)
 - **Global change (major):** increments the 1st digit (`2.0`)
 
-### Upgrading an Existing Node (1.0 / 1.1 / 1.2 / 1.3 → 1.3.1)
+### Upgrading an Existing Node (1.0 / 1.1 / 1.2 / 1.3 → 1.3.2)
 Simply re-run the installer on any already-deployed node:
 
 ```bash
@@ -19,9 +19,9 @@ curl -fsSL https://raw.githubusercontent.com/onehundredtwentyeight/nodeKeeper_sc
 ```
 
 The installer detects the active `nodeKeeper` installation, shows the installed vs. new version, and offers to run an in-place upgrade (preserving all settings in `/opt/nodekeeper/nodekeeper.env`), which automatically:
-1. Updates `/usr/local/bin/nodeKeeper` to `v1.3.1`.
+1. Updates `/usr/local/bin/nodeKeeper` to `v1.3.2`.
 2. Migrates ownership and permissions on `/opt/remnanode` (and `/var/log/remnanode`, `/var/www/html`, `/opt/3x-ui`) for the created `ADMIN_USER`.
-3. Configures passwordless `sudo` (`NOPASSWD: ALL`) for `ADMIN_USER` so non-interactive tasks work without password prompts (also applied automatically during cron updates from `1.1+` → `1.3.1` and manual upgrades from `1.0` → `1.3.1`).
+3. Configures passwordless `sudo` (`NOPASSWD: ALL`) for `ADMIN_USER` so non-interactive tasks work without password prompts (also applied automatically during cron updates from `1.1+` → `1.3.2` and manual upgrades from `1.0` → `1.3.2`).
 4. Refreshes `/opt/nodekeeper/maintenance.sh` (including non-interactive APT/dpkg lock waiting and automatic `dpkg` recovery) without resetting your maintenance schedule.
 5. Registers the daily auto-update cron check.
 

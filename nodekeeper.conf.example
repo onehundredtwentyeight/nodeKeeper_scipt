@@ -1,5 +1,5 @@
 # ==============================================================================
-# nodeKeeper / remnainstall v1.3.1 — Configuration File Example
+# nodeKeeper / remnainstall v1.3.2 — Configuration File Example
 # ==============================================================================
 # Usage:
 #   bash install.sh --config /path/to/nodekeeper.conf --yes

@@ -5,7 +5,7 @@
 # ==============================================================================
 set -o pipefail
 
-NK_VERSION="1.3.1"
+NK_VERSION="1.3.2"
 NK_REPO_RAW_URL_DEFAULT="https://raw.githubusercontent.com/onehundredtwentyeight/nodeKeeper_scipt/main"
 NK_DIR="/opt/nodekeeper"
 NK_ENV="${NK_DIR}/nodekeeper.env"
@@ -1066,13 +1066,24 @@ APT_COMMON_OPTS=(
     -o Dpkg::Options::="--force-confold"
 )
 
+apt_lock_is_busy() {
+    if command -v fuser >/dev/null 2>&1; then
+        fuser /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock /var/lib/apt/lists/lock /var/cache/apt/archives/lock >/dev/null 2>&1
+        return $?
+    elif command -v lsof >/dev/null 2>&1; then
+        lsof /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock /var/lib/apt/lists/lock /var/cache/apt/archives/lock >/dev/null 2>&1
+        return $?
+    elif command -v pgrep >/dev/null 2>&1; then
+        pgrep -x 'apt|apt-get|dpkg|unattended-upgr' >/dev/null 2>&1
+        return $?
+    fi
+    return 1
+}
+
 wait_for_apt_locks() {
     local waited=0
     local max_wait=120
-    if ! command -v fuser >/dev/null 2>&1; then
-        return 0
-    fi
-    while fuser /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock /var/lib/apt/lists/lock /var/cache/apt/archives/lock >/dev/null 2>&1; do
+    while apt_lock_is_busy; do
         if [ "$waited" -ge "$max_wait" ]; then
             echo "[WARN] Timed out waiting ${max_wait}s for APT/dpkg locks."
             return 1
@@ -1089,19 +1100,27 @@ wait_for_apt_locks() {
 maint_apt_requires_intervention() {
     local log_file="$1"
     [ -f "$log_file" ] || return 1
-    if grep -qE "You must correct your GRUB install devices|cannot grub-install to it|grub-pc/install_devices" "$log_file" 2>/dev/null; then
+    if grep -qiE "You must correct your GRUB install devices|cannot grub-install to it|grub-pc/install_devices" "$log_file" 2>/dev/null; then
         return 0
     fi
-    if grep -qE "DEBIAN_FRONTEND=(dialog|readline)|Please run .*dpkg-reconfigure|cannot be configured non-?interactively|requires interactive|must be configured interactively|EOF on stdin at conffile prompt" "$log_file" 2>/dev/null; then
+    if grep -qiE "DEBIAN_FRONTEND=(dialog|readline)|debconf: unable to initialize frontend:|debconf: falling back to frontend:|Please run .*dpkg-reconfigure|cannot be configured non-?interactively|requires interactive|must be configured interactively|EOF on stdin at conffile prompt" "$log_file" 2>/dev/null; then
         return 0
     fi
-    if grep -qE "No space left on device|You don't have enough free space in|Read-only file system|You have held broken packages" "$log_file" 2>/dev/null; then
+    if grep -qiE "No space left on device|You don't have enough free space in|Read-only file system|you have held broken packages" "$log_file" 2>/dev/null; then
         return 0
     fi
-    if grep -qE "Could not get lock|Unable to acquire the dpkg frontend lock" "$log_file" 2>/dev/null; then
+    if grep -qiE "does not have a Release file|is not signed|NO_PUBKEY|GPG error:|Could not get lock|Unable to acquire the dpkg frontend lock" "$log_file" 2>/dev/null; then
         return 0
     fi
     return 1
+}
+
+save_maint_apt_error_log() {
+    local src_file="$1"
+    local err_file="${LOG_DIR}/apt_error_${DATE}.log"
+    if [ -f "$src_file" ]; then
+        cp "$src_file" "$err_file" 2>/dev/null || true
+    fi
 }
 
 run_maint_os_upgrade() {
@@ -1112,8 +1131,9 @@ run_maint_os_upgrade() {
     /usr/bin/apt-get update -o DPkg::Lock::Timeout=120 </dev/null 2>&1 | tee "$upd_log"
     rc="${PIPESTATUS[0]}"
     if [ "$rc" -ne 0 ]; then
-        if grep -qE "No space left on device|Read-only file system|does not have a Release file|is not signed|NO_PUBKEY|GPG error:|Could not get lock|Unable to acquire the dpkg frontend lock" "$upd_log" 2>/dev/null; then
+        if maint_apt_requires_intervention "$upd_log"; then
             echo "[ERROR] apt-get update failed due to a system/repository issue requiring manual intervention (exit code ${rc}). Skipping OS upgrade."
+            save_maint_apt_error_log "$upd_log"
             rm -f "$upd_log"
             return 1
         fi
@@ -1123,6 +1143,7 @@ run_maint_os_upgrade() {
         rc="${PIPESTATUS[0]}"
         if [ "$rc" -ne 0 ]; then
             echo "[ERROR] apt-get update failed after retry (exit code ${rc}). Skipping OS upgrade."
+            save_maint_apt_error_log "$upd_log"
             rm -f "$upd_log"
             return 1
         fi
@@ -1139,10 +1160,10 @@ run_maint_os_upgrade() {
 
     if maint_apt_requires_intervention "$upg_log"; then
         echo "[ERROR] OS upgrade failed and requires manual user intervention (e.g. GRUB/interactive config, disk full, or held packages). Skipping automatic dpkg repair."
+        save_maint_apt_error_log "$upg_log"
         rm -f "$upg_log"
         return 1
     fi
-    rm -f "$upg_log"
 
     echo "[WARN] OS upgrade failed (exit code ${rc}); attempting automatic dpkg repair..."
     wait_for_apt_locks || true
@@ -1156,9 +1177,12 @@ run_maint_os_upgrade() {
         else
             echo "[ERROR] dpkg --configure -a failed (exit code ${rc}). Stopping OS upgrade attempt."
         fi
-        rm -f "$rep_log"
+        { echo ""; echo "=== dpkg --configure -a output ==="; cat "$rep_log"; } >> "$upg_log"
+        save_maint_apt_error_log "$upg_log"
+        rm -f "$upg_log" "$rep_log"
         return 1
     fi
+    { echo ""; echo "=== dpkg --configure -a output ==="; cat "$rep_log"; } >> "$upg_log"
     rm -f "$rep_log"
 
     fix_log=$(mktemp /tmp/nk-maint-apt-fix.XXXXXX)
@@ -1166,20 +1190,26 @@ run_maint_os_upgrade() {
     rc="${PIPESTATUS[0]}"
     if [ "$rc" -ne 0 ]; then
         echo "[ERROR] apt-get install -f failed (exit code ${rc}). Stopping OS upgrade attempt."
-        rm -f "$fix_log"
+        { echo ""; echo "=== apt-get install -f output ==="; cat "$fix_log"; } >> "$upg_log"
+        save_maint_apt_error_log "$upg_log"
+        rm -f "$upg_log" "$fix_log"
         return 1
     fi
+    { echo ""; echo "=== apt-get install -f output ==="; cat "$fix_log"; } >> "$upg_log"
     rm -f "$fix_log"
 
     echo "[INFO] Retrying OS upgrade after dpkg repair..."
     ret_log=$(mktemp /tmp/nk-maint-apt-ret.XXXXXX)
     /usr/bin/apt-get upgrade -y "${APT_COMMON_OPTS[@]}" </dev/null 2>&1 | tee "$ret_log"
     rc="${PIPESTATUS[0]}"
-    rm -f "$ret_log"
     if [ "$rc" -ne 0 ]; then
         echo "[ERROR] OS upgrade still failed after dpkg repair (exit code ${rc})."
+        { echo ""; echo "=== apt-get upgrade retry output ==="; cat "$ret_log"; } >> "$upg_log"
+        save_maint_apt_error_log "$upg_log"
+        rm -f "$upg_log" "$ret_log"
         return 1
     fi
+    rm -f "$upg_log" "$ret_log"
     echo "[OK] OS upgrade succeeded after automatic dpkg repair."
     return 0
 }
