@@ -7,7 +7,7 @@
 {
 set -o pipefail
 
-INSTALLER_VERSION="1.3"
+INSTALLER_VERSION="1.3.1"
 NK_REPO_RAW_URL="${NK_REPO_RAW_URL:-https://raw.githubusercontent.com/onehundredtwentyeight/nodeKeeper_scipt/main}"
 NK_DIR="/opt/nodekeeper"
 NK_ENV="${NK_DIR}/nodekeeper.env"
@@ -476,7 +476,7 @@ write_nodekeeper_binary() {
 # ==============================================================================
 set -o pipefail
 
-NK_VERSION="1.3"
+NK_VERSION="1.3.1"
 NK_REPO_RAW_URL_DEFAULT="https://raw.githubusercontent.com/onehundredtwentyeight/nodeKeeper_scipt/main"
 NK_DIR="/opt/nodekeeper"
 NK_ENV="${NK_DIR}/nodekeeper.env"
@@ -1504,12 +1504,19 @@ generate_maintenance_script() {
     cat > "$NK_MAINT_SCRIPT" <<'EOF'
 #!/usr/bin/env bash
 export DEBIAN_FRONTEND=noninteractive
+export DEBIAN_PRIORITY=critical
+export UCF_FORCE_CONFFOLD=1
+export APT_LISTCHANGES_FRONTEND=none
+export NEEDRESTART_MODE=l
+export NEEDRESTART_SUSPEND=1
+
 NK_DIR="/opt/nodekeeper"
 NK_ENV="${NK_DIR}/nodekeeper.env"
 LOG_DIR="${NK_DIR}/logs"
 mkdir -p "$LOG_DIR"
 
 if [ -f "$NK_ENV" ]; then
+    # shellcheck disable=SC1090
     source "$NK_ENV"
 fi
 
@@ -1523,6 +1530,130 @@ if [ "${INSTALL_MODE:-basic}" = "3xui" ]; then
 else
     COMPOSE_DIR="/opt/remnanode"
 fi
+
+APT_COMMON_OPTS=(
+    -o DPkg::Lock::Timeout=120
+    -o Dpkg::Options::="--force-confdef"
+    -o Dpkg::Options::="--force-confold"
+)
+
+wait_for_apt_locks() {
+    local waited=0
+    local max_wait=120
+    if ! command -v fuser >/dev/null 2>&1; then
+        return 0
+    fi
+    while fuser /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock /var/lib/apt/lists/lock /var/cache/apt/archives/lock >/dev/null 2>&1; do
+        if [ "$waited" -ge "$max_wait" ]; then
+            echo "[WARN] Timed out waiting ${max_wait}s for APT/dpkg locks."
+            return 1
+        fi
+        if [ "$waited" -eq 0 ]; then
+            echo "[INFO] Waiting for another APT/dpkg process to finish..."
+        fi
+        sleep 3
+        waited=$((waited + 3))
+    done
+    return 0
+}
+
+maint_apt_requires_intervention() {
+    local log_file="$1"
+    [ -f "$log_file" ] || return 1
+    if grep -qE "You must correct your GRUB install devices|cannot grub-install to it|grub-pc/install_devices" "$log_file" 2>/dev/null; then
+        return 0
+    fi
+    if grep -qE "DEBIAN_FRONTEND=(dialog|readline)|Please run .*dpkg-reconfigure|cannot be configured non-?interactively|requires interactive|must be configured interactively|EOF on stdin at conffile prompt" "$log_file" 2>/dev/null; then
+        return 0
+    fi
+    if grep -qE "No space left on device|You don't have enough free space in|Read-only file system|You have held broken packages" "$log_file" 2>/dev/null; then
+        return 0
+    fi
+    if grep -qE "Could not get lock|Unable to acquire the dpkg frontend lock" "$log_file" 2>/dev/null; then
+        return 0
+    fi
+    return 1
+}
+
+run_maint_os_upgrade() {
+    local upd_log upg_log rep_log fix_log ret_log rc
+
+    wait_for_apt_locks || true
+    upd_log=$(mktemp /tmp/nk-maint-apt-upd.XXXXXX)
+    /usr/bin/apt-get update -o DPkg::Lock::Timeout=120 </dev/null 2>&1 | tee "$upd_log"
+    rc="${PIPESTATUS[0]}"
+    if [ "$rc" -ne 0 ]; then
+        if grep -qE "No space left on device|Read-only file system|does not have a Release file|is not signed|NO_PUBKEY|GPG error:|Could not get lock|Unable to acquire the dpkg frontend lock" "$upd_log" 2>/dev/null; then
+            echo "[ERROR] apt-get update failed due to a system/repository issue requiring manual intervention (exit code ${rc}). Skipping OS upgrade."
+            rm -f "$upd_log"
+            return 1
+        fi
+        echo "[WARN] apt-get update failed (exit code ${rc}); retrying in 5s..."
+        sleep 5
+        /usr/bin/apt-get update -o DPkg::Lock::Timeout=120 </dev/null 2>&1 | tee "$upd_log"
+        rc="${PIPESTATUS[0]}"
+        if [ "$rc" -ne 0 ]; then
+            echo "[ERROR] apt-get update failed after retry (exit code ${rc}). Skipping OS upgrade."
+            rm -f "$upd_log"
+            return 1
+        fi
+    fi
+    rm -f "$upd_log"
+
+    upg_log=$(mktemp /tmp/nk-maint-apt-upg.XXXXXX)
+    /usr/bin/apt-get upgrade -y "${APT_COMMON_OPTS[@]}" </dev/null 2>&1 | tee "$upg_log"
+    rc="${PIPESTATUS[0]}"
+    if [ "$rc" -eq 0 ]; then
+        rm -f "$upg_log"
+        return 0
+    fi
+
+    if maint_apt_requires_intervention "$upg_log"; then
+        echo "[ERROR] OS upgrade failed and requires manual user intervention (e.g. GRUB/interactive config, disk full, or held packages). Skipping automatic dpkg repair."
+        rm -f "$upg_log"
+        return 1
+    fi
+    rm -f "$upg_log"
+
+    echo "[WARN] OS upgrade failed (exit code ${rc}); attempting automatic dpkg repair..."
+    wait_for_apt_locks || true
+
+    rep_log=$(mktemp /tmp/nk-maint-dpkg-rep.XXXXXX)
+    /usr/bin/dpkg --force-confdef --force-confold --configure -a </dev/null 2>&1 | tee "$rep_log"
+    rc="${PIPESTATUS[0]}"
+    if [ "$rc" -ne 0 ]; then
+        if maint_apt_requires_intervention "$rep_log"; then
+            echo "[ERROR] dpkg --configure -a requires manual user intervention. Stopping OS upgrade attempt."
+        else
+            echo "[ERROR] dpkg --configure -a failed (exit code ${rc}). Stopping OS upgrade attempt."
+        fi
+        rm -f "$rep_log"
+        return 1
+    fi
+    rm -f "$rep_log"
+
+    fix_log=$(mktemp /tmp/nk-maint-apt-fix.XXXXXX)
+    /usr/bin/apt-get install -f -y "${APT_COMMON_OPTS[@]}" </dev/null 2>&1 | tee "$fix_log"
+    rc="${PIPESTATUS[0]}"
+    if [ "$rc" -ne 0 ]; then
+        echo "[ERROR] apt-get install -f failed (exit code ${rc}). Stopping OS upgrade attempt."
+        rm -f "$fix_log"
+        return 1
+    fi
+    rm -f "$fix_log"
+
+    echo "[INFO] Retrying OS upgrade after dpkg repair..."
+    ret_log=$(mktemp /tmp/nk-maint-apt-ret.XXXXXX)
+    /usr/bin/apt-get upgrade -y "${APT_COMMON_OPTS[@]}" </dev/null 2>&1 | tee "$ret_log"
+    rc="${PIPESTATUS[0]}"
+    rm -f "$ret_log"
+    if [ "$rc" -ne 0 ]; then
+        echo "[ERROR] OS upgrade still failed after dpkg repair (exit code ${rc})."
+        return 1
+    fi
+    echo "[OK] OS upgrade succeeded after automatic dpkg repair."
+    return 0
+}
 
 DATE=$(date +%Y-%m-%d_%H-%M)
 if [ "$MAINT_LOGGING" = "true" ]; then
@@ -1538,7 +1669,7 @@ fi
     if [ -d "$COMPOSE_DIR" ] && [ -f "${COMPOSE_DIR}/docker-compose.yml" ]; then
         cd "$COMPOSE_DIR" && /usr/bin/docker compose pull
     fi
-    /usr/bin/apt-get update && /usr/bin/apt-get upgrade -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold"
+    run_maint_os_upgrade || echo "[WARN] OS upgrade did not complete cleanly; continuing maintenance so containers and cron remain active."
     if [ -d "$COMPOSE_DIR" ] && [ -f "${COMPOSE_DIR}/docker-compose.yml" ] && [ "${SERVER_DISABLED:-false}" != "true" ]; then
         if [ "${INSTALL_MODE:-basic}" = "3xui" ]; then
             cd "$COMPOSE_DIR" && /usr/bin/docker compose up -d
@@ -3275,8 +3406,263 @@ collect_parameters() {
 }
 
 # ==============================================================================
-# Step 2: Base Dependencies & Pre-Flight Diagnostics
+# Step 2: APT/dpkg Safety Helpers, Base Dependencies & Pre-Flight Diagnostics
 # ==============================================================================
+APT_COMMON_OPTS=(
+    -o DPkg::Lock::Timeout=120
+    -o Dpkg::Options::="--force-confdef"
+    -o Dpkg::Options::="--force-confold"
+)
+APT_INTERVENTION_REASON=""
+APT_INTERVENTION_HINT=""
+
+apt_env_init() {
+    export DEBIAN_FRONTEND=noninteractive
+    export DEBIAN_PRIORITY=critical
+    export UCF_FORCE_CONFFOLD=1
+    export APT_LISTCHANGES_FRONTEND=none
+    export NEEDRESTART_MODE=l
+    export NEEDRESTART_SUSPEND=1
+}
+
+wait_for_apt_locks() {
+    local waited=0
+    local max_wait=120
+    if ! command -v fuser >/dev/null 2>&1; then
+        return 0
+    fi
+    while fuser /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock /var/lib/apt/lists/lock /var/cache/apt/archives/lock >/dev/null 2>&1; do
+        if [ "$waited" -ge "$max_wait" ]; then
+            warn "Timed out waiting ${max_wait}s for another APT/dpkg process to release locks."
+            return 1
+        fi
+        if [ "$waited" -eq 0 ]; then
+            info "Another APT/dpkg process is active (e.g. unattended-upgrades / cloud-init); waiting for lock release..."
+        fi
+        sleep 3
+        waited=$((waited + 3))
+    done
+    return 0
+}
+
+save_install_error_log() {
+    local prefix="$1"
+    local src_file="$2"
+    local ts saved_path
+    ts=$(date +%Y-%m-%d_%H-%M-%S)
+    if mkdir -p "$NK_LOG_DIR" 2>/dev/null && [ -w "$NK_LOG_DIR" ]; then
+        saved_path="${NK_LOG_DIR}/${prefix}_${ts}.log"
+    else
+        saved_path="/tmp/nodekeeper_${prefix}_${ts}.log"
+    fi
+    if [ -f "$src_file" ]; then
+        cp "$src_file" "$saved_path" 2>/dev/null || saved_path="$src_file"
+    fi
+    echo "$saved_path"
+}
+
+print_apt_failure_details() {
+    local log_file="$1"
+    [ -f "$log_file" ] || return 0
+    local summary
+    summary=$(grep -E -A 2 "You must correct your GRUB install devices|cannot grub-install to it|Errors were encountered while processing:|dpkg: error processing|DEBIAN_FRONTEND=(dialog|readline)|No space left on device|Read-only file system|You have held broken packages|Could not get lock|Unable to acquire the dpkg frontend lock|does not have a Release file|is not signed|NO_PUBKEY|GPG error:|^[[:space:]]*E:" "$log_file" 2>/dev/null | head -n 30 || true)
+    if [ -z "$summary" ]; then
+        summary=$(tail -n 20 "$log_file" 2>/dev/null || true)
+    fi
+    if [ -n "$summary" ]; then
+        echo -e "${C_YELLOW}--- Relevant Error Output ---${C_RESET}" >&2
+        echo "$summary" >&2
+        echo -e "${C_YELLOW}-----------------------------${C_RESET}" >&2
+    fi
+}
+
+apt_output_requires_intervention() {
+    local log_file="$1"
+    APT_INTERVENTION_REASON=""
+    APT_INTERVENTION_HINT=""
+    [ -f "$log_file" ] || return 1
+
+    if grep -qE "You must correct your GRUB install devices|cannot grub-install to it|grub-pc/install_devices" "$log_file" 2>/dev/null; then
+        APT_INTERVENTION_REASON="GRUB bootloader package requires interactive device selection (stale disk ID from VPS image)."
+        APT_INTERVENTION_HINT="Run 'DEBIAN_FRONTEND=dialog dpkg --configure grub-pc && dpkg --configure -a', then re-run this installer."
+        return 0
+    fi
+
+    if grep -qE "DEBIAN_FRONTEND=(dialog|readline)|Please run .*dpkg-reconfigure|cannot be configured non-?interactively|requires interactive|must be configured interactively|EOF on stdin at conffile prompt" "$log_file" 2>/dev/null; then
+        APT_INTERVENTION_REASON="One or more packages require interactive configuration and cannot be processed non-interactively."
+        APT_INTERVENTION_HINT="Resolve the package configuration interactively (e.g. 'DEBIAN_FRONTEND=dialog dpkg --configure -a'), then re-run this installer."
+        return 0
+    fi
+
+    if grep -qE "No space left on device|You don't have enough free space in" "$log_file" 2>/dev/null; then
+        APT_INTERVENTION_REASON="Insufficient free disk space to complete APT/dpkg operations."
+        APT_INTERVENTION_HINT="Free up disk space (check 'df -h'), then re-run this installer."
+        return 0
+    fi
+
+    if grep -qE "Read-only file system" "$log_file" 2>/dev/null; then
+        APT_INTERVENTION_REASON="Filesystem is mounted read-only; packages cannot be modified."
+        APT_INTERVENTION_HINT="Repair or remount the filesystem read-write, then re-run this installer."
+        return 0
+    fi
+
+    if grep -qE "You have held broken packages" "$log_file" 2>/dev/null; then
+        APT_INTERVENTION_REASON="APT reported held broken packages blocking automatic resolution."
+        APT_INTERVENTION_HINT="Inspect held packages ('apt-mark showhold') and resolve conflicts manually, then re-run this installer."
+        return 0
+    fi
+
+    if grep -qE "Could not get lock|Unable to acquire the dpkg frontend lock" "$log_file" 2>/dev/null; then
+        APT_INTERVENTION_REASON="Another APT/dpkg process held the package lock past the wait timeout."
+        APT_INTERVENTION_HINT="Wait for background package managers (e.g. unattended-upgrades / cloud-init) to finish, then re-run this installer."
+        return 0
+    fi
+
+    if grep -qE "does not have a Release file|is not signed|NO_PUBKEY|GPG error:" "$log_file" 2>/dev/null; then
+        APT_INTERVENTION_REASON="An APT repository is misconfigured, missing a Release file, or has a GPG signature error."
+        APT_INTERVENTION_HINT="Fix or remove the failing repository under /etc/apt/sources.list(.d/), then re-run this installer."
+        return 0
+    fi
+
+    return 1
+}
+
+abort_apt_intervention() {
+    local context="$1"
+    local log_file="$2"
+    local saved_log
+    saved_log=$(save_install_error_log "apt_error" "$log_file")
+    err "Installation aborted during ${context}: manual user intervention is required."
+    err "Reason: ${APT_INTERVENTION_REASON}"
+    print_apt_failure_details "$log_file"
+    err "Action required: ${APT_INTERVENTION_HINT}"
+    err "Full APT/dpkg log saved to: ${saved_log}"
+    rm -f "$log_file"
+    exit 1
+}
+
+run_apt_update() {
+    apt_env_init
+    wait_for_apt_locks || true
+
+    local upd_log rc saved_log
+    upd_log=$(mktemp /tmp/nodekeeper-apt-update.XXXXXX)
+    apt-get update -o DPkg::Lock::Timeout=120 </dev/null 2>&1 | tee "$upd_log"
+    rc="${PIPESTATUS[0]}"
+    if [ "$rc" -eq 0 ]; then
+        rm -f "$upd_log"
+        return 0
+    fi
+
+    if apt_output_requires_intervention "$upd_log"; then
+        abort_apt_intervention "APT package list update" "$upd_log"
+    fi
+
+    warn "apt-get update failed (exit code ${rc}); retrying in 5 seconds..."
+    sleep 5
+    wait_for_apt_locks || true
+    apt-get update -o DPkg::Lock::Timeout=120 </dev/null 2>&1 | tee "$upd_log"
+    rc="${PIPESTATUS[0]}"
+    if [ "$rc" -eq 0 ]; then
+        rm -f "$upd_log"
+        return 0
+    fi
+
+    if apt_output_requires_intervention "$upd_log"; then
+        abort_apt_intervention "APT package list update" "$upd_log"
+    fi
+
+    saved_log=$(save_install_error_log "apt_update_error" "$upd_log")
+    err "Installation aborted: 'apt-get update' failed after retry (exit code ${rc})."
+    print_apt_failure_details "$upd_log"
+    err "Check network connectivity and APT repository configuration, then re-run this installer."
+    err "Full log saved to: ${saved_log}"
+    rm -f "$upd_log"
+    exit 1
+}
+
+run_apt_with_recovery() {
+    local desc="$1"
+    shift
+    apt_env_init
+    wait_for_apt_locks || true
+
+    local apt_log repair_log fix_log retry_log rc saved_log
+    apt_log=$(mktemp /tmp/nodekeeper-apt.XXXXXX)
+    apt-get "$@" "${APT_COMMON_OPTS[@]}" </dev/null 2>&1 | tee "$apt_log"
+    rc="${PIPESTATUS[0]}"
+    if [ "$rc" -eq 0 ]; then
+        rm -f "$apt_log"
+        return 0
+    fi
+
+    if apt_output_requires_intervention "$apt_log"; then
+        abort_apt_intervention "$desc" "$apt_log"
+    fi
+
+    warn "${desc} failed (exit code ${rc}). Attempting automatic dpkg repair and retry..."
+    rm -f "$apt_log"
+    wait_for_apt_locks || true
+
+    info "Running: dpkg --force-confdef --force-confold --configure -a"
+    repair_log=$(mktemp /tmp/nodekeeper-dpkg-repair.XXXXXX)
+    dpkg --force-confdef --force-confold --configure -a </dev/null 2>&1 | tee "$repair_log"
+    rc="${PIPESTATUS[0]}"
+    if [ "$rc" -ne 0 ]; then
+        if apt_output_requires_intervention "$repair_log"; then
+            abort_apt_intervention "dpkg repair (${desc})" "$repair_log"
+        fi
+        saved_log=$(save_install_error_log "dpkg_repair_error" "$repair_log")
+        err "Installation aborted: automatic repair ('dpkg --configure -a') failed (exit code ${rc}) during ${desc}."
+        print_apt_failure_details "$repair_log"
+        err "Fix the broken package(s) manually, then re-run this installer."
+        err "Full log saved to: ${saved_log}"
+        rm -f "$repair_log"
+        exit 1
+    fi
+    rm -f "$repair_log"
+
+    info "Running: apt-get install -f -y"
+    fix_log=$(mktemp /tmp/nodekeeper-apt-fix.XXXXXX)
+    apt-get install -f -y "${APT_COMMON_OPTS[@]}" </dev/null 2>&1 | tee "$fix_log"
+    rc="${PIPESTATUS[0]}"
+    if [ "$rc" -ne 0 ]; then
+        if apt_output_requires_intervention "$fix_log"; then
+            abort_apt_intervention "broken dependency fix (${desc})" "$fix_log"
+        fi
+        saved_log=$(save_install_error_log "apt_fix_error" "$fix_log")
+        err "Installation aborted: 'apt-get install -f -y' failed (exit code ${rc}) during ${desc}."
+        print_apt_failure_details "$fix_log"
+        err "Resolve package dependencies manually, then re-run this installer."
+        err "Full log saved to: ${saved_log}"
+        rm -f "$fix_log"
+        exit 1
+    fi
+    rm -f "$fix_log"
+
+    info "Retrying ${desc} after dpkg repair..."
+    retry_log=$(mktemp /tmp/nodekeeper-apt-retry.XXXXXX)
+    apt-get "$@" "${APT_COMMON_OPTS[@]}" </dev/null 2>&1 | tee "$retry_log"
+    rc="${PIPESTATUS[0]}"
+    if [ "$rc" -eq 0 ]; then
+        rm -f "$retry_log"
+        ok "Automatic dpkg repair succeeded; ${desc} completed."
+        return 0
+    fi
+
+    if apt_output_requires_intervention "$retry_log"; then
+        abort_apt_intervention "${desc} (after dpkg repair)" "$retry_log"
+    fi
+
+    saved_log=$(save_install_error_log "apt_retry_error" "$retry_log")
+    err "Installation aborted: ${desc} still failed (exit code ${rc}) after 'dpkg --configure -a' and 'apt-get install -f -y'."
+    print_apt_failure_details "$retry_log"
+    err "Inspect the errors above and resolve the package issue manually before re-running this installer."
+    err "Full log saved to: ${saved_log}"
+    rm -f "$retry_log"
+    exit 1
+}
+
 detect_os_id() {
     if [ -r /etc/os-release ]; then
         (
@@ -3301,13 +3687,14 @@ install_ookla_speedtest() {
     local os_id
     os_id="$(detect_os_id)"
     info "Installing Ookla Speedtest CLI (detected OS: ${os_id})..."
+    apt_env_init
 
     # Ubuntu: the Ookla packagecloud APT repo has no releases for recent
     # Ubuntu suites (e.g. noble/24.04 returns 404), so Snap is the default.
     if [ "$os_id" = "ubuntu" ]; then
-        export DEBIAN_FRONTEND=noninteractive
         if ! command -v snap >/dev/null 2>&1; then
-            apt-get install -y snapd >/dev/null 2>&1 || true
+            wait_for_apt_locks || true
+            apt-get install -y "${APT_COMMON_OPTS[@]}" snapd </dev/null >/dev/null 2>&1 || true
             systemctl enable --now snapd >/dev/null 2>&1 || true
         fi
         if command -v snap >/dev/null 2>&1; then
@@ -3326,10 +3713,10 @@ install_ookla_speedtest() {
 
     # Debian: the Ookla APT repository provides debian suites (jessie..trixie).
     if [ "$os_id" = "debian" ]; then
+        wait_for_apt_locks || true
         if curl -fsSL https://packagecloud.io/install/repositories/ookla/speedtest-cli/script.deb.sh | bash >/dev/null 2>&1; then
-            export DEBIAN_FRONTEND=noninteractive
-            apt-get update -y >/dev/null 2>&1 || true
-            if apt-get install -y speedtest >/dev/null 2>&1; then
+            apt-get update -o DPkg::Lock::Timeout=120 </dev/null >/dev/null 2>&1 || true
+            if apt-get install -y "${APT_COMMON_OPTS[@]}" speedtest </dev/null >/dev/null 2>&1; then
                 ok "Ookla Speedtest CLI installed via APT."
                 return 0
             fi
@@ -3345,9 +3732,9 @@ install_ookla_speedtest() {
 
 run_preflight_checks() {
     step "1/8 Preparing Base Packages & Running Pre-flight Diagnostics"
-    export DEBIAN_FRONTEND=noninteractive
-    apt-get update -y
-    apt-get install -y curl wget sudo ca-certificates cron gnupg lsb-release ufw
+    apt_env_init
+    run_apt_update
+    run_apt_with_recovery "base package installation" install -y curl wget sudo ca-certificates cron gnupg lsb-release ufw
 
     mkdir -p "$NK_DIR" "$NK_LOG_DIR"
     local diag_ts diag_log
@@ -3390,23 +3777,75 @@ configure_system_and_hostname() {
     step "2/8 Setting Hostname & Updating System Packages"
     info "Setting hostname to '${NODE_HOSTNAME}'..."
     hostnamectl set-hostname "$NODE_HOSTNAME" || echo "$NODE_HOSTNAME" > /etc/hostname
-    if ! grep -q "$NODE_HOSTNAME" /etc/hosts 2>/dev/null; then
+    if ! grep -qw "$NODE_HOSTNAME" /etc/hosts 2>/dev/null; then
         echo "127.0.1.1 ${NODE_HOSTNAME}" >> /etc/hosts
     fi
     ok "Hostname set to: $(hostname)"
 
     info "Running non-interactive system upgrade..."
-    export DEBIAN_FRONTEND=noninteractive
-    apt-get update -y
-    apt-get upgrade -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold"
+    apt_env_init
+    run_apt_update
+    run_apt_with_recovery "system package upgrade" upgrade -y
     ok "System packages updated."
 }
 
 # ==============================================================================
 # Step 4: Install BBR, Fail2ban, and Docker
 # ==============================================================================
+verify_docker_installation() {
+    if ! command -v docker >/dev/null 2>&1; then
+        err "Docker installation check failed: 'docker' binary not found in PATH."
+        err "Cannot proceed with nodeKeeper deployment without Docker."
+        exit 1
+    fi
+
+    local docker_ver
+    if ! docker_ver=$(docker --version 2>&1) || [ -z "$docker_ver" ]; then
+        err "Docker installation check failed: 'docker --version' returned an error."
+        [ -n "${docker_ver:-}" ] && err "Output: ${docker_ver}"
+        exit 1
+    fi
+
+    if ! systemctl enable --now docker; then
+        err "Docker installation check failed: could not enable or start the Docker service."
+        systemctl status docker --no-pager -n 20 >&2 || true
+        exit 1
+    fi
+
+    if ! systemctl is-active --quiet docker; then
+        err "Docker installation check failed: Docker systemd service is not active."
+        systemctl status docker --no-pager -n 20 >&2 || true
+        exit 1
+    fi
+
+    local attempt=0
+    while ! docker info >/dev/null 2>&1; do
+        if [ "$attempt" -ge 5 ]; then
+            err "Docker installation check failed: Docker daemon is not responding to 'docker info'."
+            systemctl status docker --no-pager -n 20 >&2 || true
+            exit 1
+        fi
+        sleep 1
+        attempt=$((attempt + 1))
+    done
+
+    if ! docker compose version >/dev/null 2>&1; then
+        warn "Docker Compose plugin ('docker compose') not found; attempting to install docker-compose-plugin..."
+        run_apt_with_recovery "Docker Compose plugin installation" install -y docker-compose-plugin
+        if ! docker compose version >/dev/null 2>&1; then
+            err "Docker installation check failed: 'docker compose' plugin is still unavailable."
+            exit 1
+        fi
+    fi
+
+    local compose_ver
+    compose_ver=$(docker compose version --short 2>/dev/null || docker compose version 2>/dev/null | head -n 1 || echo "compose ok")
+    ok "Docker is active (${docker_ver}; Compose ${compose_ver})."
+}
+
 install_core_tools() {
     step "3/8 Installing BBR, Fail2ban, and Docker"
+    apt_env_init
 
     # BBR
     info "Enabling TCP BBR congestion control..."
@@ -3419,7 +3858,7 @@ EOF
 
     # Fail2ban for SSH
     info "Installing and configuring Fail2ban for SSH..."
-    apt-get install -y fail2ban
+    run_apt_with_recovery "Fail2ban installation" install -y fail2ban
     mkdir -p /etc/fail2ban/jail.d
     cat > /etc/fail2ban/jail.d/sshd.local <<EOF
 [sshd]
@@ -3438,12 +3877,37 @@ EOF
     # Docker
     if ! command -v docker >/dev/null 2>&1; then
         info "Installing Docker Engine..."
-        curl -fsSL https://get.docker.com | sh
+        local docker_script docker_log docker_rc saved_log
+        docker_script=$(mktemp /tmp/nodekeeper-get-docker.XXXXXX)
+        if ! curl -fsSL https://get.docker.com -o "$docker_script"; then
+            rm -f "$docker_script"
+            err "Installation aborted: failed to download Docker install script from https://get.docker.com."
+            exit 1
+        fi
+
+        wait_for_apt_locks || true
+        docker_log=$(mktemp /tmp/nodekeeper-docker-install.XXXXXX)
+        sh "$docker_script" </dev/null 2>&1 | tee "$docker_log"
+        docker_rc="${PIPESTATUS[0]}"
+        rm -f "$docker_script"
+
+        if [ "$docker_rc" -ne 0 ]; then
+            if apt_output_requires_intervention "$docker_log"; then
+                abort_apt_intervention "Docker Engine installation" "$docker_log"
+            fi
+            saved_log=$(save_install_error_log "docker_install_error" "$docker_log")
+            err "Installation aborted: Docker Engine installation script failed (exit code ${docker_rc})."
+            print_apt_failure_details "$docker_log"
+            err "Full Docker installation log saved to: ${saved_log}"
+            rm -f "$docker_log"
+            exit 1
+        fi
+        rm -f "$docker_log"
     else
         info "Docker is already installed."
     fi
-    systemctl enable --now docker >/dev/null 2>&1 || true
-    ok "Docker is active ($(docker --version 2>/dev/null || echo 'installed'))."
+
+    verify_docker_installation
 }
 
 # ==============================================================================
@@ -3542,7 +4006,12 @@ install_warp_unattended() {
         return 0
     fi
 
-    apt-get install -y wireguard wireguard-tools
+    apt_env_init
+    wait_for_apt_locks || true
+    if ! apt-get install -y "${APT_COMMON_OPTS[@]}" wireguard wireguard-tools </dev/null; then
+        warn "Failed to install wireguard packages; skipping Cloudflare WARP installation."
+        return 0
+    fi
 
     local arch
     arch=$(uname -m)

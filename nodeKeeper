@@ -5,7 +5,7 @@
 # ==============================================================================
 set -o pipefail
 
-NK_VERSION="1.3"
+NK_VERSION="1.3.1"
 NK_REPO_RAW_URL_DEFAULT="https://raw.githubusercontent.com/onehundredtwentyeight/nodeKeeper_scipt/main"
 NK_DIR="/opt/nodekeeper"
 NK_ENV="${NK_DIR}/nodekeeper.env"
@@ -1033,12 +1033,19 @@ generate_maintenance_script() {
     cat > "$NK_MAINT_SCRIPT" <<'EOF'
 #!/usr/bin/env bash
 export DEBIAN_FRONTEND=noninteractive
+export DEBIAN_PRIORITY=critical
+export UCF_FORCE_CONFFOLD=1
+export APT_LISTCHANGES_FRONTEND=none
+export NEEDRESTART_MODE=l
+export NEEDRESTART_SUSPEND=1
+
 NK_DIR="/opt/nodekeeper"
 NK_ENV="${NK_DIR}/nodekeeper.env"
 LOG_DIR="${NK_DIR}/logs"
 mkdir -p "$LOG_DIR"
 
 if [ -f "$NK_ENV" ]; then
+    # shellcheck disable=SC1090
     source "$NK_ENV"
 fi
 
@@ -1052,6 +1059,130 @@ if [ "${INSTALL_MODE:-basic}" = "3xui" ]; then
 else
     COMPOSE_DIR="/opt/remnanode"
 fi
+
+APT_COMMON_OPTS=(
+    -o DPkg::Lock::Timeout=120
+    -o Dpkg::Options::="--force-confdef"
+    -o Dpkg::Options::="--force-confold"
+)
+
+wait_for_apt_locks() {
+    local waited=0
+    local max_wait=120
+    if ! command -v fuser >/dev/null 2>&1; then
+        return 0
+    fi
+    while fuser /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock /var/lib/apt/lists/lock /var/cache/apt/archives/lock >/dev/null 2>&1; do
+        if [ "$waited" -ge "$max_wait" ]; then
+            echo "[WARN] Timed out waiting ${max_wait}s for APT/dpkg locks."
+            return 1
+        fi
+        if [ "$waited" -eq 0 ]; then
+            echo "[INFO] Waiting for another APT/dpkg process to finish..."
+        fi
+        sleep 3
+        waited=$((waited + 3))
+    done
+    return 0
+}
+
+maint_apt_requires_intervention() {
+    local log_file="$1"
+    [ -f "$log_file" ] || return 1
+    if grep -qE "You must correct your GRUB install devices|cannot grub-install to it|grub-pc/install_devices" "$log_file" 2>/dev/null; then
+        return 0
+    fi
+    if grep -qE "DEBIAN_FRONTEND=(dialog|readline)|Please run .*dpkg-reconfigure|cannot be configured non-?interactively|requires interactive|must be configured interactively|EOF on stdin at conffile prompt" "$log_file" 2>/dev/null; then
+        return 0
+    fi
+    if grep -qE "No space left on device|You don't have enough free space in|Read-only file system|You have held broken packages" "$log_file" 2>/dev/null; then
+        return 0
+    fi
+    if grep -qE "Could not get lock|Unable to acquire the dpkg frontend lock" "$log_file" 2>/dev/null; then
+        return 0
+    fi
+    return 1
+}
+
+run_maint_os_upgrade() {
+    local upd_log upg_log rep_log fix_log ret_log rc
+
+    wait_for_apt_locks || true
+    upd_log=$(mktemp /tmp/nk-maint-apt-upd.XXXXXX)
+    /usr/bin/apt-get update -o DPkg::Lock::Timeout=120 </dev/null 2>&1 | tee "$upd_log"
+    rc="${PIPESTATUS[0]}"
+    if [ "$rc" -ne 0 ]; then
+        if grep -qE "No space left on device|Read-only file system|does not have a Release file|is not signed|NO_PUBKEY|GPG error:|Could not get lock|Unable to acquire the dpkg frontend lock" "$upd_log" 2>/dev/null; then
+            echo "[ERROR] apt-get update failed due to a system/repository issue requiring manual intervention (exit code ${rc}). Skipping OS upgrade."
+            rm -f "$upd_log"
+            return 1
+        fi
+        echo "[WARN] apt-get update failed (exit code ${rc}); retrying in 5s..."
+        sleep 5
+        /usr/bin/apt-get update -o DPkg::Lock::Timeout=120 </dev/null 2>&1 | tee "$upd_log"
+        rc="${PIPESTATUS[0]}"
+        if [ "$rc" -ne 0 ]; then
+            echo "[ERROR] apt-get update failed after retry (exit code ${rc}). Skipping OS upgrade."
+            rm -f "$upd_log"
+            return 1
+        fi
+    fi
+    rm -f "$upd_log"
+
+    upg_log=$(mktemp /tmp/nk-maint-apt-upg.XXXXXX)
+    /usr/bin/apt-get upgrade -y "${APT_COMMON_OPTS[@]}" </dev/null 2>&1 | tee "$upg_log"
+    rc="${PIPESTATUS[0]}"
+    if [ "$rc" -eq 0 ]; then
+        rm -f "$upg_log"
+        return 0
+    fi
+
+    if maint_apt_requires_intervention "$upg_log"; then
+        echo "[ERROR] OS upgrade failed and requires manual user intervention (e.g. GRUB/interactive config, disk full, or held packages). Skipping automatic dpkg repair."
+        rm -f "$upg_log"
+        return 1
+    fi
+    rm -f "$upg_log"
+
+    echo "[WARN] OS upgrade failed (exit code ${rc}); attempting automatic dpkg repair..."
+    wait_for_apt_locks || true
+
+    rep_log=$(mktemp /tmp/nk-maint-dpkg-rep.XXXXXX)
+    /usr/bin/dpkg --force-confdef --force-confold --configure -a </dev/null 2>&1 | tee "$rep_log"
+    rc="${PIPESTATUS[0]}"
+    if [ "$rc" -ne 0 ]; then
+        if maint_apt_requires_intervention "$rep_log"; then
+            echo "[ERROR] dpkg --configure -a requires manual user intervention. Stopping OS upgrade attempt."
+        else
+            echo "[ERROR] dpkg --configure -a failed (exit code ${rc}). Stopping OS upgrade attempt."
+        fi
+        rm -f "$rep_log"
+        return 1
+    fi
+    rm -f "$rep_log"
+
+    fix_log=$(mktemp /tmp/nk-maint-apt-fix.XXXXXX)
+    /usr/bin/apt-get install -f -y "${APT_COMMON_OPTS[@]}" </dev/null 2>&1 | tee "$fix_log"
+    rc="${PIPESTATUS[0]}"
+    if [ "$rc" -ne 0 ]; then
+        echo "[ERROR] apt-get install -f failed (exit code ${rc}). Stopping OS upgrade attempt."
+        rm -f "$fix_log"
+        return 1
+    fi
+    rm -f "$fix_log"
+
+    echo "[INFO] Retrying OS upgrade after dpkg repair..."
+    ret_log=$(mktemp /tmp/nk-maint-apt-ret.XXXXXX)
+    /usr/bin/apt-get upgrade -y "${APT_COMMON_OPTS[@]}" </dev/null 2>&1 | tee "$ret_log"
+    rc="${PIPESTATUS[0]}"
+    rm -f "$ret_log"
+    if [ "$rc" -ne 0 ]; then
+        echo "[ERROR] OS upgrade still failed after dpkg repair (exit code ${rc})."
+        return 1
+    fi
+    echo "[OK] OS upgrade succeeded after automatic dpkg repair."
+    return 0
+}
 
 DATE=$(date +%Y-%m-%d_%H-%M)
 if [ "$MAINT_LOGGING" = "true" ]; then
@@ -1067,7 +1198,7 @@ fi
     if [ -d "$COMPOSE_DIR" ] && [ -f "${COMPOSE_DIR}/docker-compose.yml" ]; then
         cd "$COMPOSE_DIR" && /usr/bin/docker compose pull
     fi
-    /usr/bin/apt-get update && /usr/bin/apt-get upgrade -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold"
+    run_maint_os_upgrade || echo "[WARN] OS upgrade did not complete cleanly; continuing maintenance so containers and cron remain active."
     if [ -d "$COMPOSE_DIR" ] && [ -f "${COMPOSE_DIR}/docker-compose.yml" ] && [ "${SERVER_DISABLED:-false}" != "true" ]; then
         if [ "${INSTALL_MODE:-basic}" = "3xui" ]; then
             cd "$COMPOSE_DIR" && /usr/bin/docker compose up -d
