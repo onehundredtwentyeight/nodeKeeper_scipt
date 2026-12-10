@@ -1,5 +1,5 @@
 # ==============================================================================
-# nodeKeeper / remnainstall v1.3.2 — Configuration File Example
+# nodeKeeper / remnainstall v1.3.3 — Configuration File Example
 # ==============================================================================
 # Usage:
 #   bash install.sh --config /path/to/nodekeeper.conf --yes
@@ -85,4 +85,5 @@ MAINT_EXTRA_CMD=""
 # 10. Script Auto-Update Cron (nodeKeeper v1.1+)
 # Daily check against GitHub; installs update automatically if remote version > local version
 AUTO_UPDATE_ENABLED="true"
-NK_REPO_RAW_URL="https://raw.githubusercontent.com/onehundredtwentyeight/nodeKeeper_scipt/main"
+# Auto-updater tries nodeKeeper_script first and falls back to legacy nodeKeeper_scipt if unavailable
+NK_REPO_RAW_URL="https://raw.githubusercontent.com/onehundredtwentyeight/nodeKeeper_script/main"

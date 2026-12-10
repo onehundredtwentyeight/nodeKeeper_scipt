@@ -7,8 +7,10 @@
 {
 set -o pipefail
 
-INSTALLER_VERSION="1.3.2"
-NK_REPO_RAW_URL="${NK_REPO_RAW_URL:-https://raw.githubusercontent.com/onehundredtwentyeight/nodeKeeper_scipt/main}"
+INSTALLER_VERSION="1.3.3"
+NK_REPO_RAW_URL_DEFAULT="https://raw.githubusercontent.com/onehundredtwentyeight/nodeKeeper_script/main"
+NK_REPO_RAW_URL_LEGACY="https://raw.githubusercontent.com/onehundredtwentyeight/nodeKeeper_scipt/main"
+NK_REPO_RAW_URL="${NK_REPO_RAW_URL:-$NK_REPO_RAW_URL_DEFAULT}"
 NK_DIR="/opt/nodekeeper"
 NK_ENV="${NK_DIR}/nodekeeper.env"
 NK_LOG_DIR="${NK_DIR}/logs"
@@ -419,6 +421,7 @@ detect_installed_version() {
 }
 
 write_nk_env_file() {
+    [ "${NK_REPO_RAW_URL%/}" = "$NK_REPO_RAW_URL_LEGACY" ] && NK_REPO_RAW_URL="$NK_REPO_RAW_URL_DEFAULT"
     mkdir -p "$NK_DIR" "$NK_LOG_DIR"
     (
         umask 077
@@ -476,8 +479,9 @@ write_nodekeeper_binary() {
 # ==============================================================================
 set -o pipefail
 
-NK_VERSION="1.3.2"
-NK_REPO_RAW_URL_DEFAULT="https://raw.githubusercontent.com/onehundredtwentyeight/nodeKeeper_scipt/main"
+NK_VERSION="1.3.3"
+NK_REPO_RAW_URL_DEFAULT="https://raw.githubusercontent.com/onehundredtwentyeight/nodeKeeper_script/main"
+NK_REPO_RAW_URL_LEGACY="https://raw.githubusercontent.com/onehundredtwentyeight/nodeKeeper_scipt/main"
 NK_DIR="/opt/nodekeeper"
 NK_ENV="${NK_DIR}/nodekeeper.env"
 NK_LOG_DIR="${NK_DIR}/logs"
@@ -766,6 +770,7 @@ load_env() {
     fi
     NK_INSTALLED_VERSION="${NK_INSTALLED_VERSION:-$NK_VERSION}"
     NK_REPO_RAW_URL="${NK_REPO_RAW_URL:-$NK_REPO_RAW_URL_DEFAULT}"
+    [ "${NK_REPO_RAW_URL%/}" = "$NK_REPO_RAW_URL_LEGACY" ] && NK_REPO_RAW_URL="$NK_REPO_RAW_URL_DEFAULT"
     AUTO_UPDATE_ENABLED="${AUTO_UPDATE_ENABLED:-true}"
     NODE_HOSTNAME="${NODE_HOSTNAME:-$(hostname)}"
     INSTALL_MODE="${INSTALL_MODE:-basic}"
@@ -1879,9 +1884,15 @@ cmd_update() {
     [ "$action" = "--auto" ] && echo "=== [${ts}] nodeKeeper Auto-Update Check (current: v${NK_VERSION}) ==="
 
     local installer_url="${NK_REPO_RAW_URL%/}/install.sh"
+    local legacy_url="${NK_REPO_RAW_URL_LEGACY%/}/install.sh"
     if ! curl -fsSL --connect-timeout 10 --max-time 30 "$installer_url" -o "$tmp_installer"; then
-        err "Failed to download ${installer_url}"
-        return 1
+        if [ "${NK_REPO_RAW_URL%/}" = "$NK_REPO_RAW_URL_DEFAULT" ] \
+            && curl -fsSL --connect-timeout 10 --max-time 30 "$legacy_url" -o "$tmp_installer"; then
+            warn "Primary URL unavailable; fell back to legacy URL (${legacy_url})."
+        else
+            err "Failed to download ${installer_url}"
+            return 1
+        fi
     fi
 
     if ! bash -n "$tmp_installer" 2>/dev/null; then
@@ -2981,7 +2992,8 @@ perform_upgrade() {
     fi
 
     # Fill defaults for fields introduced in v1.1+ / v1.2+
-    NK_REPO_RAW_URL="${NK_REPO_RAW_URL:-https://raw.githubusercontent.com/onehundredtwentyeight/nodeKeeper_scipt/main}"
+    NK_REPO_RAW_URL="${NK_REPO_RAW_URL:-$NK_REPO_RAW_URL_DEFAULT}"
+    [ "${NK_REPO_RAW_URL%/}" = "$NK_REPO_RAW_URL_LEGACY" ] && NK_REPO_RAW_URL="$NK_REPO_RAW_URL_DEFAULT"
     if [ "$CLI_NO_AUTO_UPDATE" = "true" ]; then
         AUTO_UPDATE_ENABLED="false"
     else
